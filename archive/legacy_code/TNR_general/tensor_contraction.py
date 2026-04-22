@@ -1,0 +1,113 @@
+from util import *
+import string
+import jax
+from functools import partial
+
+def einsum_strs_initial(n):
+    """Tuple of n‑3 einsum subscripts to contract the top row (left→right)."""
+    lbl = string.ascii_letters
+    subs = []
+    term = f"{lbl[n]}{lbl[0]}"
+    for i in range(1, n - 1):
+        term2 = f"{lbl[n]}{lbl[n + 1]}{lbl[i]}"
+        out = f"{lbl[:i + 1]}{lbl[n + 1]}"
+        subs.append(f"{term},{term2}->{out}")
+        term = f"{lbl[:i + 1]}{lbl[n]}"
+    # final boundary merge
+    term2 = f"{lbl[n]}{lbl[n - 1]}"
+    out = f"{lbl[:n]}"
+    subs.append(f"{term},{term2}->{out}")
+    return tuple(subs)
+
+def process_initial(t_arr, einsubs, bound_T, inv_bound_T, conduct_y):
+    # 1) build a single sequence of all the tensors we want to fold in:
+    #    (first the n-3 middles, then the final boundary tensor)
+    if conduct_y:
+        t = jnp.sum(t_arr[0, 0], axis = 0)
+        t_end = jnp.sum(t_arr[-1], axis = (1, 2))
+    else:
+        t = jnp.sum(jnp.einsum("abcd, ae -> ebcd", t_arr[0], inv_bound_T)[0], axis = 0)
+        t_end = jnp.sum(jnp.einsum("abcd,c->abd", t_arr[-1], bound_T), axis = 1)
+    t_mid_list = jnp.sum(t_arr[1:-1], axis = 2)
+    seq = tuple(t_mid_list) + (t_end,)
+    # 2) run a single for‑loop, zipping subscripts ↔ tensors
+    log_scale = 0
+    for s, m in zip(einsubs, seq):
+        t = jnp.einsum(s, t, m)
+        t, log_scale_step = rescale_tensor(t)
+        log_scale += log_scale_step
+        #jax.debug.print("log_scale_step:{}", log_scale_step)
+    return t, log_scale
+
+# ——————————————————————————————————————————
+# 2) single‑column (“bulk”) contractions for BC
+# ——————————————————————————————————————————
+
+def einsum_strs_column(n):
+    """Tuple of n‑2 einsum subscripts to merge a column into a running tensor."""
+    lbl = string.ascii_letters
+    subs = []
+    # first merge (left boundary)
+    term1 = lbl[:n]
+    term2 = f"{lbl[0]}{lbl[n]}{lbl[n+1]}"
+    out   = f"{lbl[n+1]}{lbl[n]}{lbl[1:n]}"
+    subs.append(f"{term1},{term2}->{out}")
+    term1 = f"{lbl[0]}{lbl[n]}{lbl[1:n]}"
+    # middle plaquettes
+    for j in range(1, n-1):
+        term2 = f"{lbl[n]}{lbl[j]}{lbl[n+2]}{lbl[n+1]}"
+        out   = f"{lbl[:j]}{lbl[n+1]}{lbl[n+2]}{lbl[j+1:n]}"
+        subs.append(f"{term1},{term2}->{out}")
+        term1 = f"{lbl[:j+1]}{lbl[n]}{lbl[j+1:n]}"
+    # final boundary merge
+    term2 = f"{lbl[n]}{lbl[n-1]}{lbl[n+1]}"
+    out   = f"{lbl[:n-1]}{lbl[n+1]}"
+    subs.append(f"{term1},{term2}->{out}")
+    return tuple(subs)
+
+@partial(jax.jit, static_argnums=(2,))
+def process_col(tensor, t_arr, einsum_strs):
+    """
+    Take an existing 'tensor' and fold in one column of BC‑tensors,
+    using the precomputed subscripts.
+    """
+    log_scale = 0.0
+    for sub, tpl in zip(einsum_strs, t_arr):
+        tensor = jnp.einsum(sub, tensor, tpl)
+        tensor, log_scale_step = rescale_tensor(tensor)
+        log_scale += log_scale_step
+    return tensor, log_scale
+
+
+@partial(jax.jit, static_argnums=(1, 2, -1))
+def log_prob_bulk(tensor_arr, str_ini, str_col, bound_T, inv_bound_T, conduct_y):
+    tensor, log_scale = process_initial(tensor_arr[0], str_ini, bound_T, inv_bound_T, conduct_y)
+    ## ---------- body for lax.scan -------------------------------
+    def _scan_step(carry, row):
+        tensor, ls = carry
+
+        # build t_ini / t_end for THIS row
+        if conduct_y:                               # compile‑time constant
+            t_ini = row[0, 0]
+            t_end = jnp.sum(row[-1], axis = 2)
+        else:
+            t_ini = jnp.einsum("abcd,ae->ebcd", row[0], inv_bound_T)[0]
+            t_end = jnp.einsum("abcd,c->abd",    row[-1], bound_T)
+
+        t_arr = (t_ini, *tuple(row[1:-1]), t_end)
+
+        tensor, step_ls = process_col(tensor, t_arr, str_col)
+        #jax.debug.print("step_ls: {}", step_ls)
+        return (tensor, ls + step_ls), None
+
+    (tensor, log_scale), _ = lax.scan(_scan_step,(tensor, log_scale), tensor_arr[1:]) # *only* the array, nothing else
+
+    Pr = jnp.sum(tensor)
+    #jax.debug.print("PR:{}, log_scale:{}", jnp.log(Pr), log_scale)
+    return jnp.log(Pr) + log_scale, Pr
+
+batch_log_prob_bulk = vmap(log_prob_bulk, (0, None, None, None, None, None))
+
+
+
+
