@@ -1,2 +1,2 @@
-matplotlib>=3.8
-numpy>=1.26
+-r requirements-plot.txt
+jax>=0.4.30
