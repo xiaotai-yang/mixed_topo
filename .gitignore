@@ -4,17 +4,12 @@
 
 __pycache__/
 *.py[cod]
-.ipynb_checkpoints/
 .pytest_cache/
 
-jax_ir_dumps/
-record/
-
-domain_wall_m1_data/
-TNR_uniform_scan/data/
-data_spiral_gamma_J_haar_np/
-archive/code_backup_2026-04-19/
-
+# Raw simulation output is intentionally not part of this repository.
 *.npy
 *.npz
-*.prof
+!data/figure_data.npz
+
+# Optional local raster previews.
+figures/*.png
